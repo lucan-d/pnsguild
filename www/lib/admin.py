@@ -3,7 +3,7 @@ import os
 import re
 import time
 
-from lib import auth, config, evutil, images, store, tpl
+from lib import auth, config, evutil, images, sheetimport, store, tpl
 from lib import shift as shiftmod
 from lib.forms import validate_char
 from lib.tpl import h
@@ -517,6 +517,7 @@ def event_edit(req, srv, eid):
 <button class="btn primary">保存</button>
 </form>
 <h2>参加状況（%d件）</h2>
+<p><a class="btn small" href="%s">スプレッドシートから取り込む</a></p>
 <table class="list"><tr><th>キャラクター</th><th>区分</th><th>更新</th><th></th></tr>%s</table>
 %s
 <h2>発表シフト</h2>
@@ -532,10 +533,245 @@ def event_edit(req, srv, eid):
               _shift_form_part(ev.get("shift"), ev.get("choices", []),
                                shiftmod.slot_map(ev)),
               " checked" if ev.get("closed") else "",
-              len(ev.get("entries") or {}), rows, entry_form, pub_html,
+              len(ev.get("entries") or {}), h(aurl("/%s/e/%s/import" % (srv, eid))),
+              rows, entry_form, pub_html,
               h(aurl("/%s/e/%s" % (srv, eid))), _csrf_input())
     return _page("イベント: %s" % ev["title"], body,
                  back=aurl("/%s/events" % srv))
+
+
+def _import_url_form(errors, notices=()):
+    body = "".join(tpl.notice(n) for n in notices) + tpl.errors_html(errors) + """
+<form method="post" action="" class="stack admin-form">%s
+<input type="hidden" name="act" value="preview">
+<label>スプレッドシートの共有URL *<input type="text" name="sheet_url" required
+ placeholder="https://docs.google.com/spreadsheets/d/.../edit?gid=..."></label>
+<p class="hint">シートの共有設定が「リンクを知っている全員が閲覧可」になっている
+必要があります。必要な列: %s</p>
+<button class="btn primary">読み込む</button>
+</form>""" % (_csrf_input(), h(", ".join(sheetimport.REQUIRED_COLUMNS)))
+    return body
+
+
+def _import_confirm_html(ev, classified, csv_text, values, vmap_selected=None,
+                         resolve_selected=None, new_choice_name_val=None,
+                         new_key_val=""):
+    """確認画面を組み立てる。
+
+    vmap_selected/resolve_selected/new_choice_name_val は、バリデーション
+    エラーで再表示する際に直前の送信内容を保持するために使う
+    （省略時はプレビュー初回表示のデフォルト）。
+    """
+    vmap_selected = vmap_selected or {}
+    resolve_selected = resolve_selected or {}
+    if new_choice_name_val is None:
+        new_choice_name_val = "予備"
+    existing = ev.get("choices", [])
+    counts = {"exact": 0, "ambiguous": 0, "new": 0}
+    for item in classified:
+        counts[item["status"]] += 1
+
+    vrows = ""
+    for i, v in enumerate(values):
+        cur = vmap_selected.get(v)
+        if cur is None:
+            cur = v if v in existing else "__skip__"
+        choices_opts = ([("__skip__", "この値の行は取り込まない")]
+                        + [(ch, ch) for ch in existing]
+                        + [("__new__", "新規区分を作る")])
+        opts = "".join(
+            '<option value="%s"%s>%s</option>'
+            % (h(val), " selected" if val == cur else "", h(label))
+            for val, label in choices_opts)
+        vrows += ('<tr><td>%s<input type="hidden" name="shiftval_name_%d" value="%s">'
+                  '</td><td><select name="shiftval_%d">%s</select></td></tr>') % (
+            h(v or "（空欄）"), i, h(v), i, opts)
+    shift_block = """
+<h2>Shift列の値 → 参加区分</h2>
+<table class="list"><tr><th>シート上の値</th><th>対応する参加区分</th></tr>%s</table>
+<label>新規区分名（上で「新規区分を作る」を選んだ場合に使用。シフトには自動配置されない）
+<input type="text" name="new_choice_name" maxlength="20" value="%s"></label>
+""" % (vrows, h(new_choice_name_val))
+
+    amb_rows = ""
+    for i, item in enumerate(classified):
+        if item["status"] != "ambiguous":
+            continue
+        row = item["row"]
+        name = row["User Name"].strip()
+        guild = (row.get("Alliance") or "").strip()
+        info = "%s / %s / %s / 部隊%s ギャザー%s Tier%s" % (
+            h(name), h(guild or "(ギルドなし)"), h(row.get("Unit Type") or ""),
+            h(row.get("Troop Size") or "-"), h(row.get("Rally Size") or "-"),
+            h(row.get("Tier") or "-"))
+        cur = resolve_selected.get(i, "new")
+        radios = ('<label class="radio"><input type="radio" name="resolve_%d" '
+                  'value="new"%s> 新規キャラとして登録</label>') % (
+            i, " checked" if cur == "new" else "")
+        for c in item["candidates"]:
+            radios += ('<label class="radio"><input type="radio" name="resolve_%d" '
+                      'value="%s"%s> 既存「%s」（%s, id %s）に上書き</label>') % (
+                i, h(c["id"]), " checked" if cur == c["id"] else "",
+                h(c["name"]), h(c.get("guild") or ""), h(c["id"]))
+        amb_rows += '<div class="prow"><p>%s</p>%s</div>' % (info, radios)
+    amb_block = ""
+    if amb_rows:
+        amb_block = "<h2>要確認（%d件）</h2>%s" % (counts["ambiguous"], amb_rows)
+
+    summary = ("<p class=\"hint\">既存キャラに上書き: %d件／新規登録（予定）: %d件"
+              "／要確認: %d件（下で確認してください）</p>") % (
+        counts["exact"], counts["new"], counts["ambiguous"])
+
+    return """
+%s
+%s
+%s
+<h2>新規登録するキャラクターの編集キー</h2>
+<form method="post" action="" class="stack admin-form">%s
+<input type="hidden" name="act" value="execute">
+<textarea name="csv_text" style="display:none">%s</textarea>
+<label>共通編集キー *（%d文字以上）
+<input type="text" name="new_key" autocomplete="off" value="%s" required></label>
+<button class="btn primary">この内容で参加者を登録する</button>
+</form>""" % (summary, shift_block, amb_block, _csrf_input(), h(csv_text),
+              config.MIN_KEY_LEN, h(new_key_val))
+
+
+def event_import(req, srv, eid):
+    ev = store.get_event(srv, eid)
+    if not ev:
+        return not_found()
+    back = aurl("/%s/e/%s" % (srv, eid))
+    act = req.field("act") if req.method == "POST" else ""
+
+    if req.method == "POST" and not _csrf_ok(req):
+        return _deny()
+
+    if act == "preview":
+        errors = []
+        rows = None
+        parsed = sheetimport.parse_sheet_url(req.field("sheet_url"))
+        if not parsed:
+            errors.append("スプレッドシートのURLから読み取れませんでした。")
+        else:
+            try:
+                csv_text = sheetimport.fetch_csv(*parsed)
+                rows = sheetimport.parse_rows(csv_text)
+            except sheetimport.SheetImportError as e:
+                errors.append(str(e))
+        if errors:
+            body = _import_url_form(errors)
+        else:
+            chars = store.list_characters(srv)
+            classified = sheetimport.classify(rows, chars)
+            values = sheetimport.shift_values(rows)
+            body = _import_confirm_html(ev, classified, csv_text, values)
+        return _page("参加者取り込み: %s" % ev["title"], body, back=back)
+
+    if act == "execute":
+        errors = []
+        try:
+            rows = sheetimport.parse_rows(req.field("csv_text"))
+        except sheetimport.SheetImportError as e:
+            return _deny(str(e))
+        classified = sheetimport.classify(rows, store.list_characters(srv))
+        values = sheetimport.shift_values(rows)
+        new_key = req.field("new_key")
+        if len(new_key) < config.MIN_KEY_LEN:
+            errors.append("編集キーは%d文字以上にしてください" % config.MIN_KEY_LEN)
+        new_choice_name = req.field("new_choice_name").strip()[:20]
+        vmap = {}
+        for i, v in enumerate(values):
+            vmap[v] = req.field("shiftval_%d" % i) or "__skip__"
+        uses_new = any(sel == "__new__" for sel in vmap.values())
+        if uses_new:
+            if not new_choice_name:
+                errors.append("新規区分名を入力してください")
+            elif (new_choice_name not in ev.get("choices", [])
+                  and len(ev.get("choices", [])) >= 8):
+                errors.append("参加区分は最大8個までのため新規区分を追加できません")
+        if errors:
+            resolve_selected = dict(
+                (i, req.field("resolve_%d" % i)) for i, item in enumerate(classified)
+                if item["status"] == "ambiguous")
+            body = _import_confirm_html(
+                ev, classified, req.field("csv_text"), values,
+                vmap_selected=vmap, resolve_selected=resolve_selected,
+                new_choice_name_val=req.field("new_choice_name"),
+                new_key_val=new_key)
+            return _page("参加者取り込み: %s" % ev["title"],
+                         tpl.errors_html(errors) + body, back=back)
+
+        updated = created = skipped = entries_set = 0
+        now = _now()
+        with store.lock(srv):
+            ev = store.get_event(srv, eid) or ev
+            ev.setdefault("entries", {})
+            if uses_new and new_choice_name not in ev.get("choices", []):
+                ev.setdefault("choices", []).append(new_choice_name)
+            if uses_new:
+                shift_cfg = ev.setdefault("shift", {})
+                shift_cfg.setdefault("slots", {})[new_choice_name] = "reserve"
+
+            for i, item in enumerate(classified):
+                row = item["row"]
+                raw_shift = (row.get("Shift") or "").strip()
+                sel = vmap.get(raw_shift, "__skip__")
+                if sel == "__skip__":
+                    skipped += 1
+                    continue
+                choice = new_choice_name if sel == "__new__" else sel
+                if choice not in ev.get("choices", []):
+                    skipped += 1
+                    continue
+
+                name = row["User Name"].strip()[:30]
+                guild = (row.get("Alliance") or "").strip()[:30]
+                troop = (row.get("Unit Type") or "").strip().capitalize()
+                if troop not in config.TROOP_TYPES:
+                    troop = "Fighter"
+                march = sheetimport.num(row.get("Troop Size"))
+                gather = sheetimport.num(row.get("Rally Size"))
+                tier = sheetimport.num(row.get("Tier"))
+
+                cid = None
+                if item["status"] == "exact":
+                    cid = item["candidates"][0]["id"]
+                elif item["status"] == "ambiguous":
+                    resolved = req.field("resolve_%d" % i) or "new"
+                    cid = resolved if resolved != "new" else None
+
+                char = store.get_character(srv, cid) if cid else None
+                if char:
+                    char.update(name=name, guild=guild, troop_type=troop,
+                                march_size=march, gather_size=gather,
+                                tier=tier, updated=now)
+                    store.save_character(srv, char)
+                    updated += 1
+                else:
+                    salt = auth.new_salt()
+                    cid = store.new_char_id(srv)
+                    store.save_character(srv, dict(
+                        id=cid, name=name, guild=guild, troop_type=troop,
+                        march_size=march, gather_size=gather, tier=tier,
+                        shelter="", has_profile_img=False, album=[],
+                        upload_log=[], key_salt=salt,
+                        key_hash=auth.hash_key(salt, new_key),
+                        created=now, updated=now))
+                    created += 1
+
+                ev["entries"][cid] = {"choice": choice, "updated": now}
+                entries_set += 1
+
+            store.save_event(srv, ev)
+
+        body = tpl.notice(
+            "既存キャラ上書き %d件 ／ 新規登録 %d件 ／ 読み飛ばし %d行 ／ "
+            "参加登録 %d件" % (updated, created, skipped, entries_set))
+        body += '<p><a class="btn" href="%s">イベント管理に戻る</a></p>' % h(back)
+        return _page("参加者取り込み完了: %s" % ev["title"], body, back=back)
+
+    return _page("参加者取り込み: %s" % ev["title"], _import_url_form([]), back=back)
 
 
 ROUTES = [
@@ -550,4 +786,6 @@ ROUTES = [
     ("POST", r"/(\d{4})/events/?", events),
     ("GET", r"/(\d{4})/e/([a-z0-9]{8})", event_edit),
     ("POST", r"/(\d{4})/e/([a-z0-9]{8})", event_edit),
+    ("GET", r"/(\d{4})/e/([a-z0-9]{8})/import", event_import),
+    ("POST", r"/(\d{4})/e/([a-z0-9]{8})/import", event_import),
 ]
