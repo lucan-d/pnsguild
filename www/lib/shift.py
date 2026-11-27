@@ -10,7 +10,8 @@
 from lib import config
 
 SLOT_CHOICES = (("first", "前半"), ("second", "後半"),
-                ("both", "前後半"), ("none", "対象外"))
+                ("both", "前後半"), ("none", "対象外"),
+                ("reserve", "予備（配置なし）"))
 SLOT_VALUES = tuple(v for v, _ in SLOT_CHOICES)
 
 
@@ -49,23 +50,29 @@ def tables(ev, byid):
     smap = slot_map(ev)
     defined = set(smap.values())
     if "first" in defined or "second" in defined:
-        return [(slot, ) + _assign(ev, _participants(ev, byid, smap, slot))
+        return [(slot, ) + _assign(ev, _participants(ev, byid, smap, slot, for_assign=True))
                 for slot in ("first", "second")]
-    return [(None, ) + _assign(ev, _participants(ev, byid, smap, None))]
+    return [(None, ) + _assign(ev, _participants(ev, byid, smap, None, for_assign=True))]
 
 
 def participants(ev, byid, slot=None):
-    """指定スロットの参加者一覧（発表シフト編集の候補者などに使う）。"""
+    """指定スロットの参加者一覧（発表シフト編集の候補者などに使う）。
+
+    「予備（配置なし）」の人も含める（未配置候補として前半・後半どちらにも
+    出す）。自動振り分け（_assign）に渡す場合は for_assign=True で除外する。
+    """
     return _participants(ev, byid, slot_map(ev), slot)
 
 
-def _participants(ev, byid, smap, slot):
+def _participants(ev, byid, smap, slot, for_assign=False):
     parts = []
     entries = ev.get("entries") or {}
     for cid in sorted(entries):
         choice = entries[cid].get("choice") or ""
         s = smap.get(choice) or guess_slot(choice)
         if s == "none":
+            continue
+        if for_assign and s == "reserve":
             continue
         if slot is not None and s not in (slot, "both"):
             continue
