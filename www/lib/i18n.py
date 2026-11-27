@@ -335,9 +335,10 @@ _STRINGS = {
                                "en": "No members in the published shift"},
     "priority_hint": {
         "ja": "優先順位: キャプテン → サブ → フルタイム → 部隊数 → "
-              "ギャザー。割当: {summary}",
+              "ギャザー（シフト未配置の人は最下位）。割当: {summary}",
         "en": "Priority: Captain → Sub → Full-time → March "
-              "size → Gather. Allocation: {summary}"},
+              "size → Gather (anyone not placed in the shift ranks lowest). "
+              "Allocation: {summary}"},
     "reward_edit_hint": {
         "ja": "名前をタップで色の固定、出席チェックで分配から除外できます。",
         "en": "Tap a name to fix a color; use the attend checkbox to exclude from distribution."},

@@ -377,28 +377,34 @@ function pnsgCopyShiftText(btn){
 # ---------- 報酬分配リスト ----------
 
 def _reward_rows(ev, byid):
-    """発表シフトから1人1行（前後半合算）の行リストを優先順位順で返す。"""
+    """1人1行（前後半合算）の行リストを優先順位順で返す。
+
+    発表シフトに配置された人を優先し、参加登録はあるがどちらの半にも
+    配置されなかった人（予備など）も末尾に加える（優先度は最下位）。
+    """
     pub = ev.get("published") or {}
     smap = shift.slot_map(ev)
     entries = ev.get("entries") or {}
-    people = {}
+    placed_flags = {}
     for sl in pub.get("slots", {}).values():
         for t in sl["targets"]:
             for cid in t["members"]:
-                p = people.setdefault(cid, {"captain": False, "sub": False})
+                p = placed_flags.setdefault(cid, {"captain": False, "sub": False})
                 if t.get("captain") == cid:
                     p["captain"] = True
                 if t.get("sub") == cid:
                     p["sub"] = True
     rows = []
-    for cid, flags in people.items():
-        c = byid.get(cid)
-        if not c:
-            continue
+    for c in shift.participants(ev, byid, None):
+        cid = c["id"]
+        flags = placed_flags.get(cid)
+        placed = flags is not None
         choice = (entries.get(cid) or {}).get("choice") or ""
-        rows.append({"c": c, "captain": flags["captain"], "sub": flags["sub"],
+        rows.append({"c": c, "placed": placed,
+                     "captain": flags["captain"] if placed else False,
+                     "sub": flags["sub"] if placed else False,
                      "full": smap.get(choice) == "both"})
-    rows.sort(key=lambda r: (-r["captain"], -r["sub"], -r["full"],
+    rows.sort(key=lambda r: (not r["placed"], -r["captain"], -r["sub"], -r["full"],
                              -_march(r["c"]),
                              -(r["c"].get("gather_size") or 0), r["c"]["id"]))
     return rows
@@ -497,6 +503,8 @@ def rewards_page(req, srv, eid):
             badges += '<span class="subcap">%s</span>' % i18n.t("label_sub")
         if r["full"]:
             badges += '<span class="sub">%s</span>' % i18n.t("badge_full")
+        if not r["placed"]:
+            badges += '<span class="sub">%s</span>' % i18n.t("unplaced")
         color_cell = labels.get(r["color"], "-")
         if r["fixed"]:
             color_cell += '<span class="sub">%s</span>' % i18n.t("fixed_tag")
