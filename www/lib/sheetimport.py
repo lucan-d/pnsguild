@@ -12,6 +12,19 @@ import urllib.request
 REQUIRED_COLUMNS = ("Alliance", "User Name", "Unit Type", "Tier",
                     "Troop Size", "Rally Size", "Shift")
 
+# 実際の列見出しは、Googleフォーム側の仕様変更で多言語の注釈が付くことが
+# あるため（例: "ギルド名 ( Alliance TEG / ... )"）、完全一致ではなく
+# キーワード部分一致（大文字小文字区別なし）で列を特定する。
+_COLUMN_KEYWORDS = {
+    "Alliance": (r"alliance",),
+    "User Name": (r"user\s*name", r"game\s*name", r"character\s*name"),
+    "Unit Type": (r"unit\s*type", r"troop\s*type"),
+    "Tier": (r"tier",),
+    "Troop Size": (r"troop\s*size", r"march\s*size"),
+    "Rally Size": (r"rally\s*size",),
+    "Shift": (r"shift", r"available\s*time"),
+}
+
 _URL_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9_-]{10,80})")
 _GID_RE = re.compile(r"[#&?]gid=(\d{1,15})")
 
@@ -63,17 +76,44 @@ def fetch_csv(doc_id, gid):
     return data.decode("utf-8-sig", errors="replace")
 
 
+def resolve_columns(fieldnames):
+    """実際の列名一覧から、論理名（REQUIRED_COLUMNS）→実列名 の対応を作る。
+
+    戻り値: (mapping, missing)。mapping は見つかった分のみ。missing は
+    対応する列が1つも見つからなかった論理名のリスト。
+    """
+    fieldnames = fieldnames or []
+    mapping = {}
+    used = set()
+    for logical in REQUIRED_COLUMNS:
+        for name in fieldnames:
+            if name in used:
+                continue
+            if any(re.search(pat, name, re.IGNORECASE)
+                   for pat in _COLUMN_KEYWORDS[logical]):
+                mapping[logical] = name
+                used.add(name)
+                break
+    missing = [c for c in REQUIRED_COLUMNS if c not in mapping]
+    return mapping, missing
+
+
 def parse_rows(csv_text):
-    """CSV本文から参加者行のリストを返す（User Name が空の行は除外）。"""
+    """CSV本文から参加者行のリストを返す（User Name が空の行は除外）。
+
+    各行は論理名（Alliance, User Name, ...）をキーとする辞書に正規化する。
+    実際の列見出しがキーワード一致で特定できない場合はエラーにする。
+    """
     reader = csv.DictReader(io.StringIO(csv_text))
-    missing = [c for c in REQUIRED_COLUMNS if c not in (reader.fieldnames or [])]
+    mapping, missing = resolve_columns(reader.fieldnames)
     if missing:
         raise SheetImportError(
-            "シートに必要な列がありません: %s" % ", ".join(missing))
-    rows = [r for r in reader if (r.get("User Name") or "").strip()]
-    if not rows:
+            "シートに必要な列が見つかりません: %s" % ", ".join(missing))
+    raw_rows = [r for r in reader if (r.get(mapping["User Name"]) or "").strip()]
+    if not raw_rows:
         raise SheetImportError("取り込める行がありません（User Name が全て空欄）。")
-    return rows
+    return [{logical: (r.get(actual) or "") for logical, actual in mapping.items()}
+            for r in raw_rows]
 
 
 def num(s):
@@ -81,14 +121,54 @@ def num(s):
     return int(s) if s.isdigit() else None
 
 
+_LEADING_LABEL_RE = re.compile(r"^[A-Za-z][A-Za-z ]*")
+
+
+def shift_label(raw):
+    """Shift列の生値から比較・表示用のラベル（先頭の英単語部分）を抽出する。
+
+    例: "First half ( UTC10:00~14:00 / JST19:00~23:00 / ... )" → "First half"
+    "Fulltime 全日可能 Все время" → "Fulltime"
+    先頭が英字でなければ（想定外の形式）生値をそのまま使う。
+    """
+    raw = (raw or "").strip()
+    m = _LEADING_LABEL_RE.match(raw)
+    label = m.group(0).strip() if m else ""
+    return label or raw
+
+
 def shift_values(rows):
-    """Shift列に実際に出現する値（空白除去・重複排除、出現順）。"""
-    seen = []
+    """Shift列に出現するラベルと、各ラベルに対応する生値一覧を返す。
+
+    シート側の選択肢テキストにUTC/JST等の多言語説明が付いていても、
+    先頭の英単語部分（shift_label）でグループ化する。
+    戻り値: [(label, [raw1, raw2, ...]), ...]（ラベルの初出順）
+    """
+    order = []
+    by_label = {}
     for r in rows:
-        v = (r.get("Shift") or "").strip()
-        if v not in seen:
-            seen.append(v)
-    return seen
+        raw = (r.get("Shift") or "").strip()
+        label = shift_label(raw)
+        raws = by_label.setdefault(label, [])
+        if label not in order:
+            order.append(label)
+        if raw not in raws:
+            raws.append(raw)
+    return [(label, by_label[label]) for label in order]
+
+
+def extract_enum(raw, candidates):
+    """raw の中から candidates のいずれかを大文字小文字区別なしの単語一致で
+    探して返す（candidates 側の表記で返す）。見つからなければ None。
+
+    シート側の選択肢テキストに多言語の注釈が付いていても
+    （例: "シューター( shooter / Стрелок )"）、英語表記が含まれていれば拾う。
+    """
+    text = raw or ""
+    for c in candidates:
+        if re.search(r"(?i)\b%s\b" % re.escape(c), text):
+            return c
+    return None
 
 
 def classify(rows, existing_chars):

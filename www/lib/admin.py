@@ -547,7 +547,7 @@ def _import_url_form(errors, notices=()):
 <label>スプレッドシートの共有URL *<input type="text" name="sheet_url" required
  placeholder="https://docs.google.com/spreadsheets/d/.../edit?gid=..."></label>
 <p class="hint">シートの共有設定が「リンクを知っている全員が閲覧可」になっている
-必要があります。必要な列: %s</p>
+必要があります。必要な項目（列見出しにこれらの単語が含まれていれば認識します）: %s</p>
 <button class="btn primary">読み込む</button>
 </form>""" % (_csrf_input(), h(", ".join(sheetimport.REQUIRED_COLUMNS)))
     return body
@@ -572,10 +572,10 @@ def _import_confirm_html(ev, classified, csv_text, values, vmap_selected=None,
         counts[item["status"]] += 1
 
     vrows = ""
-    for i, v in enumerate(values):
-        cur = vmap_selected.get(v)
+    for i, (lbl, raws) in enumerate(values):
+        cur = vmap_selected.get(lbl)
         if cur is None:
-            cur = v if v in existing else "__skip__"
+            cur = lbl if lbl in existing else "__skip__"
         choices_opts = ([("__skip__", "この値の行は取り込まない")]
                         + [(ch, ch) for ch in existing]
                         + [("__new__", "新規区分を作る")])
@@ -583,9 +583,9 @@ def _import_confirm_html(ev, classified, csv_text, values, vmap_selected=None,
             '<option value="%s"%s>%s</option>'
             % (h(val), " selected" if val == cur else "", h(label))
             for val, label in choices_opts)
-        vrows += ('<tr><td>%s<input type="hidden" name="shiftval_name_%d" value="%s">'
+        vrows += ('<tr><td title="%s">%s<input type="hidden" name="shiftval_name_%d" value="%s">'
                   '</td><td><select name="shiftval_%d">%s</select></td></tr>') % (
-            h(v or "（空欄）"), i, h(v), i, opts)
+            h(raws[0] if raws else ""), h(lbl or "（空欄）"), i, h(lbl), i, opts)
     shift_block = """
 <h2>Shift列の値 → 参加区分</h2>
 <table class="list"><tr><th>シート上の値</th><th>対応する参加区分</th></tr>%s</table>
@@ -623,17 +623,17 @@ def _import_confirm_html(ev, classified, csv_text, values, vmap_selected=None,
         counts["exact"], counts["new"], counts["ambiguous"])
 
     return """
+<form method="post" action="" class="stack admin-form">%s
+<input type="hidden" name="act" value="execute">
 %s
 %s
 %s
 <h2>新規登録するキャラクターの編集キー</h2>
-<form method="post" action="" class="stack admin-form">%s
-<input type="hidden" name="act" value="execute">
 <textarea name="csv_text" style="display:none">%s</textarea>
 <label>共通編集キー *（%d文字以上）
 <input type="text" name="new_key" autocomplete="off" value="%s" required></label>
 <button class="btn primary">この内容で参加者を登録する</button>
-</form>""" % (summary, shift_block, amb_block, _csrf_input(), h(csv_text),
+</form>""" % (_csrf_input(), summary, shift_block, amb_block, h(csv_text),
               config.MIN_KEY_LEN, h(new_key_val))
 
 
@@ -681,8 +681,8 @@ def event_import(req, srv, eid):
             errors.append("編集キーは%d文字以上にしてください" % config.MIN_KEY_LEN)
         new_choice_name = req.field("new_choice_name").strip()[:20]
         vmap = {}
-        for i, v in enumerate(values):
-            vmap[v] = req.field("shiftval_%d" % i) or "__skip__"
+        for i, (lbl, _raws) in enumerate(values):
+            vmap[lbl] = req.field("shiftval_%d" % i) or "__skip__"
         uses_new = any(sel == "__new__" for sel in vmap.values())
         if uses_new:
             if not new_choice_name:
@@ -716,7 +716,8 @@ def event_import(req, srv, eid):
             for i, item in enumerate(classified):
                 row = item["row"]
                 raw_shift = (row.get("Shift") or "").strip()
-                sel = vmap.get(raw_shift, "__skip__")
+                label = sheetimport.shift_label(raw_shift)
+                sel = vmap.get(label, "__skip__")
                 if sel == "__skip__":
                     skipped += 1
                     continue
@@ -727,9 +728,8 @@ def event_import(req, srv, eid):
 
                 name = row["User Name"].strip()[:30]
                 guild = (row.get("Alliance") or "").strip()[:30]
-                troop = (row.get("Unit Type") or "").strip().capitalize()
-                if troop not in config.TROOP_TYPES:
-                    troop = "Fighter"
+                troop = sheetimport.extract_enum(
+                    row.get("Unit Type"), config.TROOP_TYPES) or "Fighter"
                 march = sheetimport.num(row.get("Troop Size"))
                 gather = sheetimport.num(row.get("Rally Size"))
                 tier = sheetimport.num(row.get("Tier"))
